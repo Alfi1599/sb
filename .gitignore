@@ -1,0 +1,26 @@
+
+# Secrets
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Node
+node_modules/
+dist/
+
+# Temporary files and backups
+*.log
+*.backup
+*.bak
+*.before-*
+*.sqlite*
+*.db
