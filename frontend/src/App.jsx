@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { MapPin, Phone, Clock, Search, Menu, X, ShoppingBag, Settings, ShieldCheck, ChevronRight, Plus, Minus, Trash2, Edit3, Eye, Sparkles, Calendar, Award, Image as ImageIcon, CheckCircle2, Lock, Unlock, Database, Server, Code, ArrowRight, Mail, UtensilsCrossed, Coffee, Croissant, Cake } from 'lucide-react';
-import { adminLogin, adminChangePassword, getSiteSettings, saveSiteSettings, submitEnquiry } from "./services/api.js";
+import { adminLogin, adminChangePassword, getSiteSettings, saveSiteSettings, submitEnquiry, getBranches, getBranchMenu, getAdminProducts, createAdminProduct, updateAdminProduct, deleteAdminProduct, uploadAdminProductImage } from "./services/api.js";
 
 
 // Social media icons (inline SVG; no extra package required)
@@ -349,8 +349,15 @@ export default function App({ mode = "public" }) {
   });
   const [announcementSaving, setAnnouncementSaving] = useState(false);
   const [announcementError, setAnnouncementError] = useState("");
-  const [products, setProducts] = useState(INITIAL_PRODUCTS);
+  const [products, setProducts] = useState(isAdminPage ? INITIAL_PRODUCTS : []);
+  const [productSaving, setProductSaving] = useState(false);
+  const [productError, setProductError] = useState("");
+  const [productImageFile, setProductImageFile] = useState(null);
+  const [removeProductImage, setRemoveProductImage] = useState(false);
   const [branches, setBranches] = useState(INITIAL_BRANCHES);
+  const [selectedBranchId, setSelectedBranchId] = useState(null);
+  const [menuLoading, setMenuLoading] = useState(false);
+  const [menuError, setMenuError] = useState("");
   const [timeline, setTimeline] = useState(INITIAL_TIMELINE);
 
   // Navigation & Intro State
@@ -431,6 +438,118 @@ export default function App({ mode = "public" }) {
     }
   }, [language]);
 
+
+  // Load active branches from the database (public page only).
+  useEffect(() => {
+    if (isAdminPage) return;
+
+    let cancelled = false;
+
+    getBranches()
+      .then((rows) => {
+        if (cancelled) return;
+
+        if (!Array.isArray(rows) || rows.length === 0) {
+          setBranches([]);
+          setProducts([]);
+          setMenuError("No active bakery branches are currently available.");
+          return;
+        }
+
+        const normalizedBranches = rows.map((branch, index) => {
+          const fallback = INITIAL_BRANCHES[index % INITIAL_BRANCHES.length];
+
+          return {
+            ...branch,
+            hours: branch.opening_hours || "Please contact the branch",
+            mapUrl: branch.maps_url || (branch.address ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(branch.address)}` : ""),
+            phone: branch.phone || branch.whatsapp_number || "Contact branch",
+            image: fallback.image,
+            note: "Choose this branch to view its menu and prices.",
+          };
+        });
+
+        setBranches(normalizedBranches);
+        setSelectedBranchId((currentId) => {
+          const stillExists = normalizedBranches.some(
+            (branch) => String(branch.id) === String(currentId)
+          );
+          return stillExists ? currentId : normalizedBranches[0].id;
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBranches([]);
+        setProducts([]);
+        setMenuError("Unable to load bakery branches. Please try again later.");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load products and prices for the selected branch (public page only).
+  useEffect(() => {
+    if (isAdminPage) return;
+    if (selectedBranchId === null || selectedBranchId === undefined) return;
+
+    let cancelled = false;
+
+    async function loadSelectedBranchMenu() {
+      setMenuLoading(true);
+      setMenuError("");
+      setProducts([]);
+
+      try {
+        const menu = await getBranchMenu(selectedBranchId);
+
+        if (cancelled) return;
+        if (!Array.isArray(menu)) {
+          throw new Error("The menu response was invalid.");
+        }
+
+        setProducts(menu.map((item) => ({
+          id: item.id,
+          branchProductId: item.branch_product_id,
+          name: item.name,
+          category: item.category,
+          description: item.description || "",
+          price: Number(item.price),
+          image: item.image_url || null,
+          veg: Boolean(item.is_veg ?? item.veg),
+          available: Boolean(item.is_available ?? item.available),
+          featured: false,
+        })));
+      } catch (error) {
+        if (cancelled) return;
+        setProducts([]);
+        setMenuError("Unable to load this branch menu. Please try again later.");
+      } finally {
+        if (!cancelled) setMenuLoading(false);
+      }
+    }
+
+    loadSelectedBranchMenu();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBranchId]);
+
+  const refreshAdminProducts = async (token = adminAccessToken) => {
+    if (!token) return;
+    const rows = await getAdminProducts(token);
+    setProducts(rows.map((item) => ({
+      ...item,
+      id: item.id,
+      image: item.image_url || item.image || null,
+      price: Number(item.price),
+      veg: Boolean(item.veg),
+      available: Boolean(item.available),
+      featured: false,
+    })));
+  };
 
   // Load persistent bilingual announcement settings from Flask.
   useEffect(() => {
@@ -527,6 +646,11 @@ export default function App({ mode = "public" }) {
       setShowAdminLogin(false);
       setActiveView("admin");
       setAdminPassword("");
+      try {
+        await refreshAdminProducts(result.access_token);
+      } catch (productLoadError) {
+        setProductError(productLoadError.message || "Could not load saved products.");
+      }
       showToast("Admin login successful.");
     } catch (error) {
       setLoginError(error.message || "Unable to sign in.");
@@ -633,15 +757,23 @@ export default function App({ mode = "public" }) {
     showToast("Logged out of Admin Panel.");
   };
 
-  // Handle Photo File Selection (converts to Data URL for preview & local state)
+  // Image selection is optional. The file is uploaded to R2 only when Save is pressed.
   const handleImageUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setNewProduct(prev => ({ ...prev, image: reader.result }));
-    };
-    reader.readAsDataURL(file);
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setProductError("Choose a JPG, PNG or WebP image.");
+      e.target.value = "";
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setProductError("Image must be 5 MB or smaller.");
+      e.target.value = "";
+      return;
+    }
+    setProductError("");
+    setProductImageFile(file);
+    setNewProduct(prev => ({ ...prev, image: URL.createObjectURL(file) }));
   };
 
   // Cinematic Heritage Intro Auto-dismiss (5 seconds)
@@ -703,29 +835,99 @@ export default function App({ mode = "public" }) {
   const cartTotal = cart.reduce((sum, item) => sum + item.price * item.qty, 0);
   const cartCount = cart.reduce((sum, item) => sum + item.qty, 0);
 
-  // Admin Product Actions
-  const handleAddProduct = (e) => {
-    e.preventDefault();
-    if (!newProduct.name || !newProduct.price) return;
-    const item = {
-      ...newProduct,
-      id: Date.now(),
-      price: Number(newProduct.price),
-      featured: false,
-      image: newProduct.image || "https://images.unsplash.com/photo-1555507036-ab1f4038808a?auto=format&fit=crop&w=600&q=80"
-    };
-    setProducts([item, ...products]);
+  // Admin Product Actions — every change is persisted through Flask to PostgreSQL.
+  const resetProductForm = () => {
     setNewProduct({ name: "", category: "Cakes and Pastries", price: "", description: "", veg: true, available: true, image: "" });
-    showToast("New product added to Digital Menu!");
+    setProductImageFile(null);
+    setRemoveProductImage(false);
+    setEditingProduct(null);
+    setProductError("");
   };
 
-  const handleDeleteProduct = (id) => {
-    setProducts(products.filter(p => p.id !== id));
-    showToast("Product removed from menu.");
+  const handleAddProduct = async (e) => {
+    e.preventDefault();
+    setProductError("");
+    if (!adminAccessToken) {
+      setProductError("Please sign in again before saving products.");
+      return;
+    }
+    if (!newProduct.name.trim() || newProduct.price === "") {
+      setProductError("Product name and price are required.");
+      return;
+    }
+    setProductSaving(true);
+    try {
+      let imageUrl = newProduct.image && /^https?:\/\//i.test(newProduct.image)
+        ? newProduct.image
+        : "";
+      if (productImageFile) {
+        const uploaded = await uploadAdminProductImage(adminAccessToken, productImageFile);
+        imageUrl = uploaded.image_url;
+      }
+      const payload = {
+        name: newProduct.name.trim(),
+        category: newProduct.category,
+        price: Number(newProduct.price),
+        description: newProduct.description.trim(),
+        is_veg: newProduct.veg,
+        is_available: newProduct.available,
+      };
+      if (imageUrl) payload.image_url = imageUrl;
+      if (editingProduct) {
+        if (removeProductImage) { payload.image_url = ""; payload.remove_image = true; }
+        await updateAdminProduct(adminAccessToken, editingProduct.id, payload);
+      } else {
+        // Backend assigns the product to all active branches by default.
+        await createAdminProduct(adminAccessToken, payload);
+      }
+      await refreshAdminProducts();
+      resetProductForm();
+      showToast(editingProduct ? "Product updated successfully." : "Product saved to the database.");
+    } catch (error) {
+      setProductError(error.message || "Could not save the product.");
+    } finally {
+      setProductSaving(false);
+    }
   };
 
-  const toggleProductAvailability = (id) => {
-    setProducts(products.map(p => p.id === id ? { ...p, available: !p.available } : p));
+  const handleEditProduct = (product) => {
+    setEditingProduct(product);
+    setProductImageFile(null);
+    setRemoveProductImage(false);
+    setProductError("");
+    setNewProduct({
+      name: product.name,
+      category: product.category,
+      price: String(product.price),
+      description: product.description || "",
+      veg: Boolean(product.veg),
+      available: Boolean(product.available),
+      image: product.image || "",
+    });
+  };
+
+  const handleDeleteProduct = async (id) => {
+    if (!adminAccessToken) return;
+    if (!window.confirm("Delete this product from all branches?")) return;
+    setProductError("");
+    try {
+      await deleteAdminProduct(adminAccessToken, id);
+      await refreshAdminProducts();
+      if (editingProduct?.id === id) resetProductForm();
+      showToast("Product deleted from the catalogue.");
+    } catch (error) {
+      setProductError(error.message || "Could not delete the product.");
+    }
+  };
+
+  const toggleProductAvailability = async (product) => {
+    if (!adminAccessToken) return;
+    try {
+      await updateAdminProduct(adminAccessToken, product.id, { available: !product.available });
+      await refreshAdminProducts();
+    } catch (error) {
+      setProductError(error.message || "Could not update product availability.");
+    }
   };
 
   return (
@@ -1049,6 +1251,65 @@ export default function App({ mode = "public" }) {
                 </p>
               </div>
 
+              {/* Database-backed branch selector */}
+              <div className="bg-[#FFFDF9] p-5 rounded-2xl border border-[#DFCFAE] shadow-sm mb-6">
+                <label
+                  htmlFor="public-branch-selector"
+                  className="block text-sm font-bold text-[#2C1810] mb-2"
+                >
+                  {tr("Choose Your Branch", "உங்கள் கிளையைத் தேர்ந்தெடுக்கவும்")}
+                </label>
+                <select
+                  id="public-branch-selector"
+                  value={selectedBranchId ?? ""}
+                  onChange={(event) => {
+                    setSelectedBranchId(event.target.value);
+                    setSelectedCategory("All");
+                    setSearchQuery("");
+                  }}
+                  disabled={branches.length === 0}
+                  className="w-full sm:max-w-md px-4 py-3 rounded-xl border border-[#DFCFAE] bg-[#FAF4E8] text-sm text-[#2C1810] focus:outline-none focus:border-[#6B1D1D]"
+                >
+                  {branches.length === 0 && (
+                    <option value="">
+                      {tr("No branches available", "கிளைகள் கிடைக்கவில்லை")}
+                    </option>
+                  )}
+                  {branches.map((branch) => (
+                    <option key={branch.id} value={branch.id}>
+                      {branch.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-[#7A5C43] mt-2">
+                  {tr(
+                    "Prices and availability are shown for the selected branch.",
+                    "தேர்ந்தெடுத்த கிளைக்கான விலைகளும் கிடைக்கும் பொருட்களும் காட்டப்படும்."
+                  )}
+                </p>
+              </div>
+
+              {menuLoading && (
+                <p className="text-center text-sm text-[#6B1D1D] mb-6">
+                  {tr("Loading branch menu...", "கிளை உணவுப் பட்டியல் ஏற்றப்படுகிறது...")}
+                </p>
+              )}
+
+              {!menuLoading && menuError && (
+                <p role="alert" className="text-center text-sm text-[#9B1C1C] mb-6">
+                  {menuError}
+                </p>
+              )}
+
+              {!menuLoading && !menuError && selectedBranchId !== null && products.length === 0 && (
+                <p className="text-center text-sm text-[#7A5C43] mb-6">
+                  {tr(
+                    "No products have been added to this branch yet.",
+                    "இந்தக் கிளைக்கு இன்னும் பொருட்கள் சேர்க்கப்படவில்லை."
+                  )}
+                </p>
+              )}
+
               {/* Search & Filter Controls */}
               <div className="bg-[#FFFDF9] p-4 sm:p-5 rounded-2xl border border-[#DFCFAE] shadow-sm mb-8 space-y-4">
                 <div className="flex flex-col sm:flex-row gap-4 justify-between items-center">
@@ -1106,11 +1367,19 @@ export default function App({ mode = "public" }) {
                     }`}
                   >
                     <div className="relative h-48 overflow-hidden bg-[#2C1810]">
-                      <img
-                        src={product.image}
-                        alt={product.name}
-                        className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
-                      />
+                      {product.image ? (
+                        <img
+                          src={product.image}
+                          alt={product.name}
+                          loading="lazy"
+                          className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center text-[#D4AF37] bg-gradient-to-br from-[#3A2118] to-[#6B1D1D]">
+                          <ImageIcon className="w-10 h-10 mb-2 opacity-80" />
+                          <span className="text-xs tracking-widest uppercase">Sundaram Bakery</span>
+                        </div>
+                      )}
                       {/* Veg / Non-Veg Badge */}
                       <div className="absolute top-3 left-3 bg-[#FFFDF9]/95 p-1.5 rounded shadow">
                         <div className={`w-3.5 h-3.5 border-2 flex items-center justify-center ${product.veg ? 'border-[#1B6B3A]' : 'border-[#9B1C1C]'}`}>
@@ -1199,6 +1468,21 @@ export default function App({ mode = "public" }) {
                       </p>
                       <div className="pt-2 border-t border-[#EAE0C8]">
                         <p className="text-xs italic text-[#7A5C43] mb-4">{isTamil ? (TAMIL_BRANCHES[branch.id]?.note || branch.note) : branch.note}</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedBranchId(branch.id);
+                            setSelectedCategory("All");
+                            setSearchQuery("");
+                            document.getElementById("menu")?.scrollIntoView({
+                              behavior: "smooth",
+                              block: "start"
+                            });
+                          }}
+                          className="inline-flex items-center justify-center w-full py-2.5 mb-2 rounded-xl bg-[#6B1D1D] text-[#FAF4E8] text-xs font-bold uppercase tracking-wider hover:bg-[#822424] transition-colors"
+                        >
+                          {tr("View This Branch Menu", "இந்தக் கிளை உணவுப் பட்டியலைப் பார்க்க")}
+                        </button>
                         <a
                           href={branch.mapUrl}
                           target="_blank"
@@ -1684,7 +1968,7 @@ export default function App({ mode = "public" }) {
                 {/* Photo Upload / URL Input */}
                 <div className="space-y-2">
                   <label className="block text-xs font-bold text-[#5C4332] uppercase tracking-wider">
-                    Product Photo
+                    Product Photo (Optional)
                   </label>
                   <label className="flex flex-col items-center justify-center w-full h-24 border-2 border-dashed border-[#DFCFAE] rounded-xl cursor-pointer bg-[#FAF4E8]/50 hover:bg-[#F3E9D2]/60 transition-colors overflow-hidden relative">
                     {newProduct.image ? (
@@ -1692,7 +1976,8 @@ export default function App({ mode = "public" }) {
                     ) : (
                       <div className="flex flex-col items-center text-[#7A5C43]">
                         <ImageIcon className="w-5 h-5 mb-1" />
-                        <span className="text-xs font-medium">Click to pick photo</span>
+                        <span className="text-xs font-medium">Click to pick photo (optional)</span>
+                        <span className="text-[10px] mt-1">Skip this to use the bakery placeholder</span>
                       </div>
                     )}
                     <input
@@ -1705,14 +1990,14 @@ export default function App({ mode = "public" }) {
                   <input
                     type="url"
                     placeholder="Or paste image URL..."
-                    value={newProduct.image.startsWith("data:") ? "" : newProduct.image}
-                    onChange={e => setNewProduct({ ...newProduct, image: e.target.value })}
+                    value={newProduct.image.startsWith("blob:") ? "" : newProduct.image}
+                    onChange={e => { setProductImageFile(null); setNewProduct({ ...newProduct, image: e.target.value }); }}
                     className="w-full px-3 py-1.5 rounded-lg border border-[#DFCFAE] text-xs"
                   />
                   {newProduct.image && (
                     <button
                       type="button"
-                      onClick={() => setNewProduct({ ...newProduct, image: "" })}
+                      onClick={() => { setProductImageFile(null); setRemoveProductImage(true); setNewProduct({ ...newProduct, image: "" }); }}
                       className="text-xs text-[#9B1C1C] hover:underline"
                     >
                       Remove photo
@@ -1728,9 +2013,11 @@ export default function App({ mode = "public" }) {
                   />
                   Vegetarian Item
                 </label>
-                <button type="submit" className="w-full py-2.5 rounded-xl bg-[#2C1810] text-[#FAF4E8] text-sm font-bold hover:bg-[#42261a]">
-                  + Add to Digital Menu
+                {productError && <p role="alert" className="text-sm text-[#9B1C1C] bg-red-50 border border-red-200 rounded-lg p-3">{productError}</p>}
+                <button type="submit" disabled={productSaving} className="w-full py-2.5 rounded-xl bg-[#2C1810] text-[#FAF4E8] text-sm font-bold hover:bg-[#42261a] disabled:opacity-60">
+                  {productSaving ? "Saving..." : editingProduct ? "Update Product" : "+ Save Product"}
                 </button>
+                {editingProduct && <button type="button" onClick={resetProductForm} className="w-full text-sm text-[#6B1D1D]">Cancel editing</button>}
               </form>
 
               {/* Product List */}
@@ -1754,7 +2041,7 @@ export default function App({ mode = "public" }) {
                           <td className="p-4 font-bold">₹{p.price}</td>
                           <td className="p-4">
                             <button
-                              onClick={() => toggleProductAvailability(p.id)}
+                              onClick={() => toggleProductAvailability(p)}
                               className={`px-2.5 py-1 rounded-full text-xs font-bold ${
                                 p.available ? "bg-[#E6F4EA] text-[#1B6B3A]" : "bg-[#FCE8E6] text-[#9B1C1C]"
                               }`}
@@ -1762,8 +2049,11 @@ export default function App({ mode = "public" }) {
                               {p.available ? "Available" : "Out of Stock"}
                             </button>
                           </td>
-                          <td className="p-4 text-right">
-                            <button onClick={() => handleDeleteProduct(p.id)} className="text-[#9B1C1C] hover:underline">
+                          <td className="p-4 text-right whitespace-nowrap">
+                            <button type="button" onClick={() => handleEditProduct(p)} className="text-[#2C1810] hover:underline mr-3" aria-label={`Edit ${p.name}`}>
+                              <Edit3 className="w-4 h-4 inline" />
+                            </button>
+                            <button type="button" onClick={() => handleDeleteProduct(p.id)} className="text-[#9B1C1C] hover:underline" aria-label={`Delete ${p.name}`}>
                               <Trash2 className="w-4 h-4 inline" />
                             </button>
                           </td>

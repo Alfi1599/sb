@@ -1,5 +1,7 @@
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
+import os
+import uuid
 
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, jwt_required, get_jwt, get_jwt_identity
@@ -63,6 +65,26 @@ def product_json(branch_product, product):
         "is_available": branch_product.is_available,
         "available": branch_product.is_available,
     }
+
+
+
+
+def ensure_default_branches():
+    """Create the four known Sundaram branches only when the DB has none."""
+    existing = Branch.query.filter_by(is_active=True).order_by(Branch.id).all()
+    if existing:
+        return existing
+
+    defaults = [
+        ("Aranthangi Court Branch", "Near Aranthangi Court, Kattumavadi - Aranthangi Rd, Aranthangi, Tamil Nadu 614616"),
+        ("Peravurani Road Branch", "Peravurani - Aranthangi Rd, Aranthangi, Tamil Nadu 614616"),
+        ("Agni Bazar Branch", "Fathima Kalandar Complex, Agni Bazar, 93, Big Bazaar St, opposite Indane Gas, Aranthangi, Tamil Nadu 614616"),
+        ("Sri Bharathi Maligai Branch", "Sri Bharathi Maligai, Aranthangi, Tamil Nadu 614616"),
+    ]
+    branches = [Branch(name=name, address=address, is_active=True) for name, address in defaults]
+    db.session.add_all(branches)
+    db.session.flush()
+    return branches
 
 
 # --------------------------------------------------
@@ -500,6 +522,101 @@ def create_branch():
 
 
 # --------------------------------------------------
+# OWNER: LIST PRODUCTS FOR ADMIN
+# --------------------------------------------------
+
+@api.get("/admin/products")
+@jwt_required()
+def list_admin_products():
+    if not require_owner():
+        return jsonify({"error": "Owner permission required"}), 403
+
+    rows = (
+        db.session.query(Product)
+        .filter(Product.is_active.is_(True))
+        .order_by(Product.created_at.desc())
+        .all()
+    )
+    result = []
+    for product in rows:
+        entries = sorted(product.branch_entries, key=lambda item: item.branch_id)
+        if not entries:
+            continue
+        entry = entries[0]
+        result.append({
+            "id": product.id,
+            "branch_product_id": entry.id,
+            "name": product.name,
+            "category": product.category.name if product.category else "",
+            "description": product.description or "",
+            "price": float(entry.price),
+            "image": product.images[0].image_url if product.images else None,
+            "image_url": product.images[0].image_url if product.images else None,
+            "veg": product.is_veg,
+            "available": all(item.is_available for item in entries),
+            "branch_ids": [item.branch_id for item in entries],
+        })
+    return jsonify(result)
+
+
+# --------------------------------------------------
+# OWNER: OPTIONAL PRODUCT IMAGE UPLOAD TO CLOUDFLARE R2
+# --------------------------------------------------
+
+@api.post("/admin/product-images")
+@jwt_required()
+def upload_product_image():
+    if not require_owner():
+        return jsonify({"error": "Owner permission required"}), 403
+
+    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
+    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    bucket = os.getenv("R2_BUCKET_NAME", "").strip()
+    public_base = os.getenv("R2_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not all((account_id, access_key, secret_key, bucket, public_base)):
+        return jsonify({
+            "error": "Image storage is not configured yet. You can save this product without an image, or configure the R2 credentials in Render."
+        }), 503
+
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "Choose an image file to upload."}), 400
+
+    allowed_types = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+    }
+    extension = allowed_types.get(uploaded.mimetype)
+    if not extension:
+        return jsonify({"error": "Only JPG, PNG and WebP images are supported."}), 400
+
+    try:
+        import boto3
+        from botocore.config import Config
+        client = boto3.client(
+            "s3",
+            endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name="auto",
+            config=Config(signature_version="s3v4"),
+        )
+        key = f"product-images/{uuid.uuid4().hex}.{extension}"
+        client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=uploaded.stream,
+            ContentType=uploaded.mimetype,
+            CacheControl="public, max-age=31536000, immutable",
+        )
+        return jsonify({"image_url": f"{public_base}/{key}", "key": key}), 201
+    except Exception:
+        return jsonify({"error": "The image could not be uploaded to Cloudflare R2. Check the R2 credentials, bucket and public URL settings."}), 502
+
+
+# --------------------------------------------------
 # OWNER: CREATE PRODUCT AND BRANCH PRICE
 # --------------------------------------------------
 
@@ -519,15 +636,26 @@ def create_product():
             "error": "Product name and category are required"
         }), 400
 
-    try:
-        branch_id = int(data.get("branch_id"))
-    except (TypeError, ValueError):
-        return jsonify({"error": "A valid branch_id is required"}), 400
+    requested_branch_ids = data.get("branch_ids")
+    if requested_branch_ids is None and data.get("branch_id") is not None:
+        requested_branch_ids = [data.get("branch_id")]
+    if requested_branch_ids is None:
+        target_branches = ensure_default_branches()
+    else:
+        if not isinstance(requested_branch_ids, list) or not requested_branch_ids:
+            return jsonify({"error": "At least one active branch is required"}), 400
+        try:
+            requested_ids = {int(value) for value in requested_branch_ids}
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid branch selection"}), 400
+        target_branches = Branch.query.filter(
+            Branch.id.in_(requested_ids), Branch.is_active.is_(True)
+        ).all()
+        if len(target_branches) != len(requested_ids):
+            return jsonify({"error": "One or more selected branches were not found"}), 404
 
-    branch = db.session.get(Branch, branch_id)
-
-    if not branch or not branch.is_active:
-        return jsonify({"error": "Branch not found"}), 404
+    if not target_branches:
+        return jsonify({"error": "Create an active branch before adding products"}), 400
 
     try:
         price = Decimal(str(data.get("price")))
@@ -551,6 +679,8 @@ def create_product():
         )
         db.session.add(category)
         db.session.flush()
+    else:
+        category.is_active = True
 
     product = Product(
         name=name,
@@ -574,23 +704,123 @@ def create_product():
         )
         db.session.add(image)
 
-    branch_product = BranchProduct(
-        branch_id=branch.id,
-        product_id=product.id,
-        price=price,
-        is_available=parse_bool(data.get("is_available"), True),
-    )
-
-    db.session.add(branch_product)
-    db.session.commit()
+    branch_products = [
+        BranchProduct(
+            branch_id=branch.id,
+            product_id=product.id,
+            price=price,
+            is_available=parse_bool(data.get("is_available"), True),
+        )
+        for branch in target_branches
+    ]
+    db.session.add_all(branch_products)
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({"error": "Could not save the product to the database"}), 500
 
     return jsonify({
         "id": product.id,
-        "branch_product_id": branch_product.id,
-        "branch_id": branch.id,
+        "branch_product_id": branch_products[0].id,
+        "branch_ids": [branch.id for branch in target_branches],
         "category": category.name,
         "price": float(price),
+        "image_url": image_url or None,
     }), 201
+
+
+# --------------------------------------------------
+# OWNER: UPDATE OR DELETE A PRODUCT
+# --------------------------------------------------
+
+@api.patch("/admin/products/<int:product_id>")
+@jwt_required()
+def update_product(product_id):
+    if not require_owner():
+        return jsonify({"error": "Owner permission required"}), 403
+    product = db.session.get(Product, product_id)
+    if not product or not product.is_active:
+        return jsonify({"error": "Product not found"}), 404
+    data = request.get_json(silent=True) or {}
+
+    if "name" in data:
+        name = str(data.get("name", "")).strip()
+        if not name or len(name) > 150:
+            return jsonify({"error": "Product name is required (maximum 150 characters)"}), 400
+        product.name = name
+    if "category" in data:
+        category_name = str(data.get("category", "")).strip()
+        if not category_name:
+            return jsonify({"error": "Category is required"}), 400
+        category = Category.query.filter(func.lower(Category.name) == category_name.lower()).first()
+        if not category:
+            category = Category(name=category_name, is_active=True)
+            db.session.add(category)
+            db.session.flush()
+        else:
+            category.is_active = True
+        product.category_id = category.id
+    if "description" in data:
+        product.description = str(data.get("description") or "").strip()
+    if "is_veg" in data:
+        product.is_veg = parse_bool(data.get("is_veg"))
+    if "is_active" in data:
+        product.is_active = parse_bool(data.get("is_active"))
+    if "image_url" in data:
+        image_url = str(data.get("image_url") or "").strip()
+        if image_url:
+            if product.images:
+                product.images[0].image_url = image_url
+                product.images[0].alt_text = product.name
+            else:
+                db.session.add(ProductImage(product_id=product.id, image_url=image_url, alt_text=product.name))
+        elif parse_bool(data.get("remove_image"), False):
+            for image in list(product.images):
+                db.session.delete(image)
+    availability_key = (
+        "available" if "available" in data
+        else "is_available" if "is_available" in data
+        else None
+    )
+
+    if "price" in data or availability_key:
+        for entry in product.branch_entries:
+            if "price" in data:
+                try:
+                    price = Decimal(str(data["price"]))
+                    if not price.is_finite() or price < 0:
+                        raise InvalidOperation()
+                    entry.price = price
+                except (InvalidOperation, ValueError, TypeError):
+                    db.session.rollback()
+                    return jsonify({"error": "Price must be a valid non-negative number"}), 400
+
+            if availability_key:
+                entry.is_available = parse_bool(data[availability_key])
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({"error": "Could not update the product"}), 500
+    return jsonify({"message": "Product updated successfully", "id": product.id})
+
+
+@api.delete("/admin/products/<int:product_id>")
+@jwt_required()
+def delete_product(product_id):
+    if not require_owner():
+        return jsonify({"error": "Owner permission required"}), 403
+    product = db.session.get(Product, product_id)
+    if not product:
+        return jsonify({"error": "Product not found"}), 404
+    try:
+        db.session.delete(product)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({"error": "Could not delete the product"}), 500
+    return jsonify({"message": "Product deleted successfully"})
 
 
 # --------------------------------------------------

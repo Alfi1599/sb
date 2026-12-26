@@ -82,3 +82,45 @@ export async function saveSiteSettings(accessToken, settings) {
     }),
   });
 }
+
+export async function getAdminProducts(accessToken) {
+  return request("/admin/products", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export async function createAdminProduct(accessToken, product) {
+  return request("/admin/products", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify(product),
+  });
+}
+
+export async function updateAdminProduct(accessToken, productId, changes) {
+  return request(`/admin/products/${encodeURIComponent(productId)}`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify(changes),
+  });
+}
+
+export async function deleteAdminProduct(accessToken, productId) {
+  return request(`/admin/products/${encodeURIComponent(productId)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export async function uploadAdminProductImage(accessToken, file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch(`${API_BASE}/admin/product-images`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: formData,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Image upload failed");
+  return data;
+}
