@@ -385,6 +385,12 @@ export default function App({ mode = "public" }) {
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [toast, setToast] = useState(null);
+  const showToast = (message) => {
+  setToast(message);
+  setTimeout(() => {
+    setToast(null);
+  }, 3000);
+};
   const [enquiryOpen, setEnquiryOpen] = useState(false);
   const [enquiryForm, setEnquiryForm] = useState({
     customer_name: "",
